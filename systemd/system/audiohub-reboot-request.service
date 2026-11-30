@@ -1,0 +1,13 @@
+[Unit]
+Description=Reboot an Audio Hub device on request from Home Assistant
+Documentation=https://github.com/imonlinux/audio-hub#updating
+
+[Service]
+Type=oneshot
+# Consume the request file, then reboot. The token is only logged (there
+# is no status file to match back — the device going down IS the
+# acknowledgement). A stale file left while this unit was disabled fires
+# on the next unit start, which is why hubd only writes it in direct
+# response to an explicit HA button press.
+ExecStart=/bin/sh -c 'token=$$(cat /run/audiohub/reboot-request 2>/dev/null); rm -f /run/audiohub/reboot-request; logger -t audiohub-reboot-request "reboot requested from HA (token $${token:0:8})"; systemctl reboot'
+SyslogIdentifier=audiohub-reboot-request

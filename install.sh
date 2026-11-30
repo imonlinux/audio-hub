@@ -338,6 +338,8 @@ install_services() {
     install -m 644 "$REPO_DIR/systemd/system/audiohub-update.timer" /etc/systemd/system/
     install -m 644 "$REPO_DIR/systemd/system/audiohub-update-request.path" /etc/systemd/system/
     install -m 644 "$REPO_DIR/systemd/system/audiohub-update-request.service" /etc/systemd/system/
+    install -m 644 "$REPO_DIR/systemd/system/audiohub-reboot-request.path" /etc/systemd/system/
+    install -m 644 "$REPO_DIR/systemd/system/audiohub-reboot-request.service" /etc/systemd/system/
     install -m 644 "$REPO_DIR/systemd/system/audiohub-update-check.service" /etc/systemd/system/
     install -m 644 "$REPO_DIR/systemd/system/audiohub-update-check.timer" /etc/systemd/system/
 
@@ -366,6 +368,7 @@ install_services() {
     systemctl enable --now wifi-powersave-off.service
     systemctl enable --now audiohub-update.timer
     systemctl enable --now audiohub-update-request.path
+    systemctl enable --now audiohub-reboot-request.path
     systemctl enable --now audiohub-update-check.timer
 
     # User services: enabled inside the hub user's manager

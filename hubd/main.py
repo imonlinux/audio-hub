@@ -33,6 +33,7 @@ import re
 import secrets
 import select
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -81,6 +82,7 @@ def audiohub_version() -> str:
 # reads the status file the root updater writes back. Overridable for tests.
 UPDATE_REQUEST_PATH = "/run/audiohub/update-request"
 UPDATE_STATUS_PATH = "/run/audiohub/update-status.json"
+REBOOT_REQUEST_PATH = "/run/audiohub/reboot-request"
 RELEASE_URL_BASE = "https://github.com/imonlinux/audio-hub/releases/tag/"
 
 
@@ -1123,6 +1125,7 @@ class MQTTBridge:
         self._ir_edit_action_callback = None
         self._ir_edit_identify_callback = None
         self._update_install_callback = None
+        self._restart_callback = None
         self._state_provider = None
         self._selection_provider = None
         self._update_provider = None
@@ -1170,6 +1173,10 @@ class MQTTBridge:
     def on_update_install(self, callback):
         """Register callback() for {id}/update/install (payload "install")."""
         self._update_install_callback = callback
+
+    def on_restart_request(self, callback):
+        """Register callback() for {id}/restart/set (payload "PRESS")."""
+        self._restart_callback = callback
 
     def attach_state_provider(self, provider):
         """Register fn() -> dict with current state, published on connect.
@@ -1272,6 +1279,7 @@ class MQTTBridge:
         client.subscribe(f"{self.cfg.device_id}/setting/+/set")
         client.subscribe(f"{self.cfg.device_id}/ir_edit/+/set")
         client.subscribe(f"{self.cfg.device_id}/update/install")
+        client.subscribe(f"{self.cfg.device_id}/restart/set")
 
         client.publish(self._availability_topic(), "online", retain=True)
         self._publish_discovery(client)
@@ -1323,6 +1331,11 @@ class MQTTBridge:
             elif len(parts) == 2 and parts[0] == "update" and parts[1] == "install":
                 if payload == "install" and self._update_install_callback is not None:
                     self._emit(self._update_install_callback)
+            # {id}/restart/set -> Restart Hub button; same request-file
+            # pattern, the root path unit performs the actual reboot
+            elif len(parts) == 2 and parts[0] == "restart" and parts[1] == "set":
+                if payload == "PRESS" and self._restart_callback is not None:
+                    self._emit(self._restart_callback)
             # {id}/setting/{key}/set -> runtime setting ("reset" = Reset button)
             elif len(parts) == 3 and parts[0] == "setting" and parts[2] == "set":
                 if self._setting_callback is not None:
@@ -1461,6 +1474,28 @@ class MQTTBridge:
             "device": device,
         })
 
+        add("sensor", "ip_address", {
+            "name": "IP Address",
+            "unique_id": f"{dev_id}_ip_address",
+            "state_topic": f"{dev_id}/ip_address/state",
+            "entity_category": "diagnostic",
+            "availability_topic": availability,
+            "icon": "mdi:ip-network",
+            "device": device,
+        })
+
+        add("button", "restart", {
+            "name": "Restart Hub",
+            "unique_id": f"{dev_id}_restart",
+            "command_topic": f"{dev_id}/restart/set",
+            "payload_press": "PRESS",
+            "device_class": "restart",
+            "entity_category": "config",
+            "availability_topic": availability,
+            "icon": "mdi:restart",
+            "device": device,
+        })
+
         entities.extend(self._selection_discovery(base, dev_id, availability, device))
         entities.extend(self._ir_discovery(base, dev_id, availability, device))
         entities.extend(self._update_discovery(base, dev_id, availability, device))
@@ -1495,6 +1530,30 @@ class MQTTBridge:
                 "device": device,
             },
         )]
+
+    def _primary_ip(self) -> "str | None":
+        """The address the hub uses to reach the MQTT broker — i.e. the
+        address on the network that matters. A UDP connect sends no
+        packets; it just makes the kernel pick the route. Falls back to
+        hostname resolution."""
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect((self.cfg.mqtt_host, self.cfg.mqtt_port))
+                return s.getsockname()[0]
+            finally:
+                s.close()
+        except OSError:
+            pass
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return None
+
+    def publish_ip_address(self, ip: str):
+        """IP Address sensor state (retained; published at connect and on
+        change from the state-sync tick)."""
+        self._publish(f"{self.cfg.device_id}/ip_address/state", ip)
 
     def publish_update_state(self, installed: str, latest: str,
                              in_progress: bool):
@@ -1789,6 +1848,10 @@ class MQTTBridge:
         self.publish_ducking_state(st.get("ducking_enabled", True), st.get("ducked", False))
         for key in ("music", "bt", "tv"):
             self.publish_activity(key, st.get(key, False))
+        ip = self._primary_ip()
+        if ip:
+            self._last_ip = ip
+            self.publish_ip_address(ip)
         if self._selection_provider is not None:
             try:
                 sel = self._selection_provider()
@@ -2273,6 +2336,7 @@ class HubDaemon:
         # updater's status file, and the last payload published (dedup —
         # the 2 s tick must not spam the retained topic).
         self._update_pending_token: "str | None" = None
+        self._last_ip: "str | None" = None
         self._update_state: dict = {"installed": audiohub_version(),
                                     "latest": "", "error": None}
         self._update_last_payload: "str | None" = None
@@ -2290,6 +2354,7 @@ class HubDaemon:
         self.mqtt.on_ir_edit_action(self._on_ir_edit_action)
         self.mqtt.on_ir_edit_identify(self._on_ir_edit_identify)
         self.mqtt.on_update_install(self._on_update_install)
+        self.mqtt.on_restart_request(self._on_restart_request)
         self.mqtt.attach_state_provider(self._snapshot)
         self.mqtt.attach_selection_provider(self._selection_snapshot)
         self.mqtt.attach_update_provider(self._update_snapshot)
@@ -2571,6 +2636,34 @@ class HubDaemon:
         log.info(f"Update: install requested from HA (token {token[:8]}...)")
         self._publish_update()
 
+    def _on_restart_request(self):
+        """HA pressed Restart Hub: drop the request file for the root path
+        unit, which consumes it and reboots the device. hubd gains no
+        privilege — same request-file pattern as the update entity. The
+        device goes down moments later, so there is deliberately no
+        in-progress state and no double-press guard: a second request just
+        rewrites the same file."""
+        token = secrets.token_hex(16)
+        try:
+            os.makedirs(os.path.dirname(REBOOT_REQUEST_PATH), exist_ok=True)
+            tmp = REBOOT_REQUEST_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(token)
+            os.replace(tmp, REBOOT_REQUEST_PATH)
+        except OSError as e:
+            log.error(f"Restart: cannot write request file "
+                      f"{REBOOT_REQUEST_PATH}: {e}")
+            return
+        log.info(f"Restart: reboot requested from HA (token {token[:8]}...)")
+
+    def _ip_address_tick(self):
+        """Publish the primary IP when it changes (DHCP renewals, roaming
+        between interfaces). Called on the 2 s state-sync cadence."""
+        ip = self.mqtt._primary_ip()
+        if ip and ip != self._last_ip:
+            self._last_ip = ip
+            self.mqtt.publish_ip_address(ip)
+
     def _update_refresh_state(self):
         """Read the updater's status file (fresh from the daily check, or
         the completion record of our own request). The state only counts as
@@ -2733,6 +2826,10 @@ class HubDaemon:
                 self._update_status_tick()
             except Exception as e:
                 log.debug(f"update status tick error: {e}")
+            try:
+                self._ip_address_tick()
+            except Exception as e:
+                log.debug(f"ip address tick error: {e}")
             snap = {}
             for source, bus in (("tv", self.cfg.bus_tv), ("bt", self.cfg.bus_bt),
                                 ("music", self.cfg.bus_music)):

@@ -85,8 +85,8 @@ Target layout (✱ = `enabled_by_default: false`):
 | Section | Entities |
 |---|---|
 | **Controls** | Master Volume, Master Mute, TV / Bluetooth / Music Volume, Audio Ducking |
-| **Configuration** | Output Device, TV Source, Duck Level, Duck Release Delay, IR Volume Step, IR Hold-to-Repeat, IR Repeat Interval ✱, IR: Key, IR: Action, IR: Identify Button, IR: Teach New Button (Phase 4), TV Detection Threshold ✱, TV Detection Interval ✱, Auto Update, Release Channel, Reset Settings ✱ |
-| **Diagnostic** | Hub Availability, Ducking Active, Music / Bluetooth / TV Playing, IR Remote (event), IR Editor Status, IR Mappings, Firmware (update entity) |
+| **Configuration** | Output Device, TV Source, Duck Level, Duck Release Delay, IR Volume Step, IR Hold-to-Repeat, IR Repeat Interval ✱, IR: Key, IR: Action, IR: Identify Button, IR: Teach New Button (Phase 4), TV Detection Threshold ✱, TV Detection Interval ✱, Auto Update, Release Channel, Reset Settings ✱, Restart Hub |
+| **Diagnostic** | Hub Availability, Ducking Active, Music / Bluetooth / TV Playing, IP Address, IR Remote (event), IR Editor Status, IR Mappings, Firmware (update entity) |
 
 The device block gains `sw_version` (from `/etc/audiohub/version`) and the
 discovery payloads gain an `origin` block (`{"name": "audio-hub", "sw": <version>}`).
@@ -349,6 +349,20 @@ If any of these fails, Phase 4 is dropped and the howto keeps the
 | Update fails | Updater writes the failure to the status file **echoing the request token**; the entity exits `in_progress` with the old `installed_version`; the journal has details. |
 | Status file older than the request (no token match yet) | hubd stays `in_progress`; the entity does not flap to "up to date" mid-install. |
 | `flirc_util` missing or not permitted | Teach New Button is not published; Identify still works. |
+### 4.10 IP Address sensor and Restart Hub button (added 2026-11-29)
+
+Two diagnostic conveniences that reuse existing patterns:
+
+| Entity | Type | Category | Topic | Notes |
+|---|---|---|---|---|
+| IP Address | sensor | diagnostic | `{id}/ip_address/state` | Primary address as seen on the route to the MQTT broker (UDP-connect trick; no packets sent). Published at connect and on change from the 2 s state-sync tick. |
+| Restart Hub | button | config | `{id}/restart/set` (`PRESS`) | `device_class: restart`. hubd drops a token file to `/run/audiohub/reboot-request`; a root path unit consumes it and runs `systemctl reboot` — same request-file pattern as §4.7, hubd stays unprivileged. The device going down is the acknowledgement; no status file, no double-press guard. |
+
+Failure mode: if the reboot-request path unit is disabled when the button is
+pressed, the request file lingers and fires on the next unit start (the file
+lives on tmpfs, so a reboot clears it) — the same accepted exposure as the
+update request.
+
 
 ## 5. Config surface changes
 
