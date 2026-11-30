@@ -86,7 +86,7 @@ Channels and per-unit settings live in `unit.env`:
 
 1. Tag and push: `git tag v1.2.3 && git push origin v1.2.3`. CI attaches `sha256sums.txt` (of the exact archives devices download) and publishes the release as a **pre-release** — that is the **canary** channel.
 2. Point a soak unit at it: set `AUDIOHUB_RELEASE_CHANNEL=canary` there (the maintainer's own unit(s)); it updates at the next weekly check, or run `sudo audiohub-update` directly.
-3. After soak, promote: edit the release on GitHub and untick **Set as a pre-release**. It is now the **stable** release; all stable units pick it up within a week.
+3. After soak, promote: `gh release edit v1.2.3 --prerelease=false --latest=true` (or edit it on GitHub: untick **Set as a pre-release** and tick **Set as the latest release** — both are required; releases created via CI carry a sticky not-latest marker that the untick alone does not clear). It is now the **stable** release; all stable units pick it up within a week.
 4. `sendspin` is version-pinned in `unit.env.example` (`AUDIOHUB_SENDSPIN_VERSION`) — bump the pin only after re-verifying the ducking hooks on hardware.
 
 ## Configuration

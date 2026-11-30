@@ -5,8 +5,11 @@
 #   stable channel  = newest release with the pre-release flag unticked
 #
 # Promotion to stable is deliberately manual: validate the pre-release on
-# your own hardware (set AUDIOHUB_RELEASE_CHANNEL=canary there), then edit
-# the release on GitHub and untick "Set as a pre-release". Stable units
+# your own hardware (set AUDIOHUB_RELEASE_CHANNEL=canary there), then run
+#   gh release edit vX.Y.Z --prerelease=false --latest=true
+# (--latest is required: releases created via the API carry a sticky
+# "not latest" marker that unticking pre-release alone does not clear,
+# and the stable channel resolves via /releases/latest). Stable units
 # pick it up on their next weekly check.
 
 name: Release
@@ -52,8 +55,9 @@ jobs:
 
           Published automatically as a **pre-release** (canary channel).
 
-          Promote to stable after validating on hardware: edit this release
-          on GitHub and untick **Set as a pre-release**. Stable-channel units
+          Promote to stable after validating on hardware:
+          gh release edit v1.2.1 --prerelease=false --latest=true
+          (--latest matters — see the workflow header). Stable-channel units
           update themselves at the next weekly check." \
             dist/sha256sums.txt \
             "dist/audio-hub-${GITHUB_REF_NAME}.tar.gz" \
