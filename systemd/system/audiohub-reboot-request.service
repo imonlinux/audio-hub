@@ -4,10 +4,12 @@ Documentation=https://github.com/imonlinux/audio-hub#updating
 
 [Service]
 Type=oneshot
-# Consume the request file, then reboot. The token is only logged (there
-# is no status file to match back — the device going down IS the
-# acknowledgement). A stale file left while this unit was disabled fires
-# on the next unit start, which is why hubd only writes it in direct
-# response to an explicit HA button press.
-ExecStart=/bin/sh -c 'token=$$(cat /run/audiohub/reboot-request 2>/dev/null); rm -f /run/audiohub/reboot-request; logger -t audiohub-reboot-request "reboot requested from HA (token $${token:0:8})"; systemctl reboot'
+# Consume the request file, then reboot. POSIX sh only (Debian /bin/sh is
+# dash: ${var:0:8} substring syntax is a bash-ism and fails with "Bad
+# substitution" — that bug swallowed the reboot request once already).
+# There is no status file to match back — the device going down IS the
+# acknowledgement. A stale file left while this unit was disabled fires on
+# the next unit start, which is why hubd only writes it in direct response
+# to an explicit HA button press.
+ExecStart=/bin/sh -c 'token=$$(cat /run/audiohub/reboot-request 2>/dev/null); rm -f /run/audiohub/reboot-request; if [ -n "$$token" ]; then logger -t audiohub-reboot-request "reboot requested from HA"; systemctl reboot; fi'
 SyslogIdentifier=audiohub-reboot-request
