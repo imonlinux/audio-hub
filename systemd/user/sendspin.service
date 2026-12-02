@@ -13,10 +13,16 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PIPEWIRE_NODE=bus.music
 Environment=PULSE_PROP_application.name=sendspin
 Environment=PULSE_PROP_media.name=sendspin
-# Syncs identity (name/client_id) from /etc/audiohub/unit.env and detects
-# the PipeWire ALSA PCM index for this boot (USB enumeration is unstable).
-# Exits nonzero when detection fails, so systemd retries via Restart=always.
+# Syncs identity (name/client_id) from /etc/audiohub/unit.env, the stable
+# device name, hardware-volume off, and the ducking hooks into
+# settings-daemon.json — then waits (up to 60 s) for a global IPv4 address
+# before starting. Sendspin registers its mDNS advertisement at startup:
+# starting before WiFi has an address registers a broken, undiscoverable
+# service (observed 2026-11-30: MA lost the player after a connection
+# drop and could never rediscover it). The wait always exits 0 — a
+# still-addressless start is no worse than the alternative.
 ExecStartPre=%h/.local/bin/sendspin-detect-device.sh
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ip -4 -o addr show scope global 2>/dev/null | grep -q . && exit 0; sleep 2; done; exit 0'
 ExecStart=%h/.local/bin/sendspin daemon
 # If the daemon dies mid-song the stop hook never runs and the ducking
 # flag would hold TV/BT down until reboot; clear it on every stop.
