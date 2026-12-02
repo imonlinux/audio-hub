@@ -37,6 +37,9 @@ if os.path.exists(unit_env):
 managed = {
     "audio_device": "pipewire",
     "use_hardware_volume": False,
+    # Reported to Music Assistant in the client hello (MA shows
+    # "Unknown Manufacturer" when the client does not send one).
+    "manufacturer": "Linux Audio Hub",
     "hook_start": f"{hook_bin} start",
     "hook_stop": f"{hook_bin} stop",
 }
