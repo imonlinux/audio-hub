@@ -19,6 +19,7 @@
 6. [Platform Verification](#6-platform-verification)
 7. [Troubleshooting](#7-troubleshooting)
 8. [Appendix — File Reference](#8-appendix--file-reference)
+9. [Bluetooth Speaker Output](#9-bluetooth-speaker-output)
 
 ---
 
@@ -1040,6 +1041,33 @@ all device-specific values before rebooting.
 | UR23 audio distortion with FLIRC present           | USB bandwidth contention on shared Full Speed bus   | Place UR23 on USB 3.0 port, FLIRC on USB 2.0                                                                          |
 | Sendspin device index shifts between reboots       | USB enumeration order is not stable                 | sendspin-detect-device.sh auto-detects correct index on every boot                                                    |
 | Ducking null sink has no audible effect            | Null sink volume does not affect monitor output     | Ducking targets input stream/source nodes directly, not vsink.program                                                 |
+
+---
+
+## 9. Bluetooth Speaker Output
+
+A paired Bluetooth speaker can serve as the hub output, selected from Home
+Assistant like any wired sink. Design details: `docs/bluetooth-output-spec.md`.
+
+**Pairing** (HA device page, Configuration section):
+
+1. Press **Bluetooth Scan** — hubd runs a 15 s discovery window.
+2. Pick the speaker from **Bluetooth Devices** (only BT audio devices are
+   listed). hubd pairs, trusts and connects it.
+3. The speaker appears under **Output Device** as `bluez_sink.<MAC>` once
+   connected; select it to route the mixed output to it.
+
+**Behavior**: selecting the speaker as Output Device connects it, switching
+away disconnects it. Master Volume (and IR volume) drive the speaker's own
+A2DP absolute volume. If the speaker powers off while selected, hubd retries
+the connection with backoff and the wired output keeps playing until it
+returns; pairing survives reboots in BlueZ.
+
+**Caveats**: A2DP adds ~150-300 ms latency — lip-sync drifts when the TV
+optical source plays through a BT speaker; accepted trade-off. Running a
+phone streaming *into* the hub at the same time a speaker is driven *out*
+puts both A2DP roles on one adapter; if quality degrades, a USB Bluetooth
+dongle is the fix.
 
 ---
 

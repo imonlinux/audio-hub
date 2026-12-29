@@ -40,7 +40,9 @@ class TestNodePrefix(unittest.TestCase):
 
 
 class TestFiltering(unittest.TestCase):
-    def test_outputs_exclude_buses_placeholders_bt(self):
+    def test_outputs_exclude_buses_and_placeholders(self):
+        # bluez_sink is INCLUDED as of docs/bluetooth-output-spec.md (BT
+        # speakers are selectable outputs); bluez_source stays excluded.
         got = hubd.hardware_output_names([
             "bus.tv", "bus.bt", "bus.music",
             "auto_null.usb-DAC.analog-stereo",
@@ -51,6 +53,7 @@ class TestFiltering(unittest.TestCase):
         self.assertEqual(got, [
             "alsa_output.platform-fe00b840.mailbox.stereo-fallback",
             "alsa_output.usb-DAC-00.analog-stereo",
+            "bluez_sink.11_22_33_44_55_66.a2dp-sink",
         ])
 
     def test_captures_exclude_monitors_and_bt(self):

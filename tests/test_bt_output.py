@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Unit tests for the Bluetooth output feature (docs/bluetooth-output-spec.md).
+
+Pure-logic coverage: MAC/option helpers, the bluetoothctl output parsers,
+the A2DP-sink endpoint filter, the unblocked output filter, BTControl
+outcome verification against a stubbed bluetoothctl, the pairing entity
+payloads, the command routing (scan button, devices select), and the
+lifecycle tick's connect/backoff/disconnect decisions with a stubbed
+BTControl. Run from the repo root:
+
+    .venv/bin/python tests/test_bt_output.py
+
+(The repo .venv needs pulsectl/paho-mqtt/evdev — the same system packages
+the Pi installs.) No BlueZ, audio stack or broker required.
+"""
+
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "hubd"))
+import main as hubd  # noqa: E402
+
+
+A2DP_SINK_UUID = "0000110b-0000-1000-8000-00805f9b34fb"
+A2DP_SRC_UUID = "0000110c-0000-1000-8000-00805f9b34fb"
+AVRCP_CTRL_UUID = "0000110e-0000-1000-8000-00805f9b34fb"
+MAC = "AA:BB:CC:DD:EE:FF"
+
+INFO_SPEAKER = (
+    "Device " + MAC + " (public)\n"
+    "\tName: Lounge Speaker\n"
+    "\tAlias: Lounge Speaker\n"
+    "\tPaired: yes\n"
+    "\tTrusted: yes\n"
+    "\tBlocked: no\n"
+    "\tConnected: yes\n"
+    "\tUUID: Audio Sink                (" + A2DP_SINK_UUID + ")\n"
+    "\tUUID: A/V Remote Control        (" + AVRCP_CTRL_UUID + ")\n")
+
+INFO_PHONE = (
+    "Device 11:22:33:44:55:66 (public)\n"
+    "\tName: James's Phone\n"
+    "\tPaired: yes\n"
+    "\tConnected: no\n"
+    "\tUUID: Audio Source              (" + A2DP_SRC_UUID + ")\n"
+    "\tUUID: A/V Remote Control Target (" + AVRCP_CTRL_UUID + ")\n")
+
+
+def make_config(**kwargs):
+    base = dict(hostname="t", device_id="t_dev", device_name="T",
+                mqtt_host="h", mqtt_port=1, mqtt_username="", mqtt_password="")
+    base.update(kwargs)
+    return hubd.HubConfig(**base)
+
+
+class ImmediateLoop:
+    """Runs call_soon_threadsafe callbacks synchronously (the paho
+    _on_message -> loop -> handler path without a real loop)."""
+
+    def call_soon_threadsafe(self, fn, *args):
+        fn(*args)
+
+
+def mqtt_msg(topic: str, payload: str):
+    return type("M", (), {"topic": topic, "payload": payload.encode()})()
+
+
+class TestOptionHelpers(unittest.TestCase):
+    def test_mac_from_stable_prefix(self):
+        self.assertEqual(hubd.bt_mac_from_output_option(
+            "bluez_sink.AA_BB_CC_DD_EE_FF"), MAC)
+
+    def test_mac_from_full_node_name(self):
+        self.assertEqual(hubd.bt_mac_from_output_option(
+            "bluez_sink.AA_BB_CC_DD_EE_FF.a2dp-sink"), MAC)
+
+    def test_non_bt_options_are_none(self):
+        self.assertIsNone(hubd.bt_mac_from_output_option(
+            "alsa_output.usb-DAC.analog-stereo"))
+        self.assertIsNone(hubd.bt_mac_from_output_option("bus.tv"))
+        self.assertIsNone(hubd.bt_mac_from_output_option(""))
+
+    def test_prefix_stability_across_profile(self):
+        self.assertEqual(
+            hubd.node_prefix("bluez_sink.AA_BB_CC_DD_EE_FF.a2dp-sink"),
+            "bluez_sink.AA_BB_CC_DD_EE_FF")
+
+    def test_endpoint_label_roundtrip(self):
+        label = hubd.bt_endpoint_label("Lounge Speaker", MAC)
+        self.assertEqual(label, "Lounge Speaker (AA:BB:CC:DD:EE:FF)")
+        self.assertEqual(hubd.bt_endpoint_mac(label), MAC)
+
+    def test_endpoint_label_with_parens_in_name(self):
+        label = hubd.bt_endpoint_label("Fun (v2)", MAC)
+        self.assertEqual(hubd.bt_endpoint_mac(label), MAC)
+
+    def test_endpoint_mac_rejects_bare_name(self):
+        self.assertIsNone(hubd.bt_endpoint_mac("Lounge Speaker"))
+
+
+class TestParsers(unittest.TestCase):
+    def test_parse_devices(self):
+        out = ("Device AA:BB:CC:DD:EE:FF Lounge Speaker\n"
+               "Device 11:22:33:44:55:66 James's Phone\n")
+        devs = hubd.parse_bt_devices(out)
+        self.assertEqual(devs, [{"mac": "AA:BB:CC:DD:EE:FF",
+                                 "name": "Lounge Speaker"},
+                                {"mac": "11:22:33:44:55:66",
+                                 "name": "James's Phone"}])
+
+    def test_parse_devices_dedups_and_skips_malformed(self):
+        out = ("Device AA:BB:CC:DD:EE:FF One\n"
+               "Device AA:BB:CC:DD:EE:FF Again\n"
+               "Device no-mac-here\n"
+               "Device BB:CC:DD:EE:FF:00\n"   # no name -> malformed, skipped
+               "garbage line\n")
+        devs = hubd.parse_bt_devices(out)
+        self.assertEqual([d["mac"] for d in devs], ["AA:BB:CC:DD:EE:FF"])
+
+    def test_parse_info_uuids(self):
+        uuids = hubd.parse_bt_info_uuids(INFO_SPEAKER)
+        self.assertEqual(uuids, [A2DP_SINK_UUID, AVRCP_CTRL_UUID])
+        self.assertEqual(hubd.parse_bt_info_uuids("no uuids here"), [])
+
+    def test_audio_sink_filter(self):
+        self.assertTrue(hubd.is_audio_sink_device(
+            hubd.parse_bt_info_uuids(INFO_SPEAKER)))
+        # A phone exposes A2DP Source (and AVRCP) but never A2DP Sink.
+        self.assertFalse(hubd.is_audio_sink_device(
+            hubd.parse_bt_info_uuids(INFO_PHONE)))
+        self.assertFalse(hubd.is_audio_sink_device([]))
+
+    def test_pair_outcome(self):
+        self.assertTrue(hubd.bt_pair_output_ok("Pairing successful"))
+        self.assertTrue(hubd.bt_pair_output_ok(
+            "Failed to pair: org.bluez.Error.AlreadyExists"))
+        self.assertFalse(hubd.bt_pair_output_ok("Failed to connect"))
+
+
+class TestOutputFilter(unittest.TestCase):
+    def test_bt_sinks_are_selectable_outputs(self):
+        sinks = ["bus.tv", "auto_null.sink",
+                 "alsa_output.platform.stereo-fallback",
+                 "bluez_sink.AA_BB_CC_DD_EE_FF.a2dp-sink", "bus.music"]
+        got = hubd.hardware_output_names(sinks)
+        self.assertEqual(got, ["alsa_output.platform.stereo-fallback",
+                               "bluez_sink.AA_BB_CC_DD_EE_FF.a2dp-sink"])
+        options = hubd.build_options(got)
+        self.assertIn("bluez_sink.AA_BB_CC_DD_EE_FF", options)
+
+
+def make_bt(info_by_mac, cmd_outputs=None):
+    """BTControl with a stubbed bluetoothctl: canned info blocks per MAC and
+    canned stdout per command string."""
+    bt = hubd.BTControl()
+    cmd_outputs = cmd_outputs or {}
+
+    def fake_ctl(*args, timeout=None):
+        key = " ".join(args)
+        if key in cmd_outputs:
+            return cmd_outputs[key]
+        if args[0] == "info":
+            return info_by_mac.get(args[1], "")
+        return ""
+    bt._ctl = fake_ctl
+    return bt
+
+
+class TestBTControl(unittest.TestCase):
+    def test_pair_idempotent_on_already_paired(self):
+        bt = make_bt({MAC: INFO_SPEAKER},
+                     {"pair " + MAC: "Failed to pair: org.bluez.Error.AlreadyExists"})
+        self.assertTrue(bt.pair(MAC))
+
+    def test_pair_failure_when_not_paired(self):
+        bt = make_bt({MAC: INFO_SPEAKER.replace("Paired: yes", "Paired: no")},
+                     {"pair " + MAC: ""})
+        self.assertFalse(bt.pair(MAC))
+
+    def test_connect_verified_against_state(self):
+        bt = make_bt({MAC: INFO_SPEAKER}, {"connect " + MAC: ""})
+        self.assertTrue(bt.connect(MAC))
+
+    def test_connect_failure_when_not_connected(self):
+        bt = make_bt({MAC: INFO_SPEAKER.replace("Connected: yes", "Connected: no")},
+                     {"connect " + MAC: ""})
+        self.assertFalse(bt.connect(MAC))
+
+    def test_disconnect_verifies_state(self):
+        bt = make_bt({MAC: INFO_SPEAKER.replace("Connected: yes", "Connected: no")},
+                     {"disconnect " + MAC: ""})
+        self.assertTrue(bt.disconnect(MAC))
+
+    def test_audio_endpoints_filter(self):
+        bt = make_bt({MAC: INFO_SPEAKER,
+                      "11:22:33:44:55:66": INFO_PHONE},
+                     {"devices": "Device " + MAC + " Lounge Speaker\n"
+                      "Device 11:22:33:44:55:66 James's Phone\n"})
+        endpoints = bt.audio_endpoints()
+        self.assertEqual(endpoints, [{"mac": MAC, "name": "Lounge Speaker"}])
+
+    def test_available_false_when_missing(self):
+        bt = hubd.BTControl()
+        bt._ctl = lambda *a, **k: (_ for _ in ()).throw(OSError("no bluetoothctl"))
+        self.assertFalse(bt.available())
+
+
+class TestDiscovery(unittest.TestCase):
+    def _bridge(self):
+        return hubd.MQTTBridge(make_config())
+
+    def test_bt_entities_published(self):
+        bridge = self._bridge()
+        entities = dict(bridge._bt_discovery(
+            "homeassistant", "t_dev", "t_dev/status", {"name": "T"}))
+        button = entities["homeassistant/button/t_dev_bt_scan/config"]
+        self.assertEqual(button["command_topic"], "t_dev/bt/scan/set")
+        self.assertEqual(button["payload_press"], "PRESS")
+        self.assertEqual(button["entity_category"], "config")
+        select = entities["homeassistant/select/t_dev_bt_devices/config"]
+        self.assertEqual(select["state_topic"], "t_dev/bt_devices/state")
+        self.assertEqual(select["command_topic"], "t_dev/bt_devices/set")
+        self.assertEqual(select["entity_category"], "config")
+        self.assertEqual(select["options"], [])
+
+    def test_full_discovery_includes_bt_entities(self):
+        bridge = self._bridge()
+
+        class Rec:
+            published = []
+            def publish(self, topic, payload, retain=False):
+                self.published.append((topic, payload))
+        bridge.client = Rec()
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge._publish_discovery(bridge.client)
+        topics = [t for t, _ in Rec.published]
+        self.assertIn("homeassistant/button/t_dev_bt_scan/config", topics)
+        self.assertIn("homeassistant/select/t_dev_bt_devices/config", topics)
+
+    def test_publish_bt_options_dedups_and_sorts(self):
+        bridge = self._bridge()
+        bridge.client = None
+        bridge.publish_bt_options(["B (BB:BB:BB:BB:BB:BB)", "A (AA:AA:AA:AA:AA:AA)"])
+        self.assertEqual(bridge._bt_options,
+                         ["A (AA:AA:AA:AA:AA:AA)", "B (BB:BB:BB:BB:BB:BB)"])
+        bridge.publish_bt_options(
+            ["A (AA:AA:AA:AA:AA:AA)", "B (BB:BB:BB:BB:BB:BB)"])  # unchanged
+        self.assertEqual(len(bridge._bt_options), 2)
+
+    def test_publish_device_state_skips_none(self):
+        class Rec:
+            published = []
+            def publish(self, topic, payload, retain=False):
+                self.published.append((topic, payload))
+        bridge = self._bridge()
+        bridge.client = Rec()
+        bridge.publish_bt_device_state(None)
+        self.assertEqual(Rec.published, [])
+        bridge.publish_bt_device_state("Lounge (AA:AA:AA:AA:AA:AA)")
+        self.assertEqual(Rec.published,
+                         [("t_dev/bt_devices/state", "Lounge (AA:AA:AA:AA:AA:AA)")])
+
+
+class TestRouting(unittest.TestCase):
+    def test_scan_button_and_devices_select(self):
+        bridge = hubd.MQTTBridge(make_config())
+        captured = []
+        bridge.on_bt_scan(lambda: captured.append("scan"))
+        bridge.on_bt_device_select(captured.append)
+        bridge._loop = ImmediateLoop()
+
+        bridge._on_message(None, None, mqtt_msg("t_dev/bt/scan/set", "PRESS"))
+        self.assertEqual(captured, ["scan"])
+        bridge._on_message(None, None, mqtt_msg(
+            "t_dev/bt_devices/set", "Lounge Speaker (AA:BB:CC:DD:EE:FF)"))
+        self.assertEqual(captured, ["scan", "Lounge Speaker (AA:BB:CC:DD:EE:FF)"])
+
+    def test_scan_ignores_non_press(self):
+        bridge = hubd.MQTTBridge(make_config())
+        captured = []
+        bridge.on_bt_scan(lambda: captured.append("scan"))
+        bridge._loop = ImmediateLoop()
+        bridge._on_message(None, None, mqtt_msg("t_dev/bt/scan/set", "ON"))
+        self.assertEqual(captured, [])
+
+    def test_source_volume_paths_untouched(self):
+        bridge = hubd.MQTTBridge(make_config())
+        captured = []
+        bridge.on_volume_command("bt", lambda level: captured.append(level))
+        bridge._loop = ImmediateLoop()
+        bridge._on_message(None, None, mqtt_msg("t_dev/bt/volume/set", "0.5"))
+        self.assertEqual(captured, [0.5])
+
+
+class FakeSelection:
+    def __init__(self, value=None):
+        self.value = value
+
+    def get(self, key):
+        return self.value
+
+
+class TestLifecycleTick(unittest.TestCase):
+    """_reconcile_bt_tick decisions with a stubbed BTControl and a
+    synchronous _bt_spawn (no event loop, no subprocesses)."""
+
+    def _daemon(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = tmp.name
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old_home)
+                        if old_home is not None
+                        else os.environ.pop("HOME", None))
+        daemon = hubd.HubDaemon(make_config())
+        # Benign BTControl stub: the synchronous _bt_spawn below calls fn()
+        # inline, so any real subprocess call would fail in this container.
+        # connect returns False (failure path) so _bt_attempts survive done()
+        # and the backoff assertions below hold.
+        daemon.bt = type("B", (), {
+            "paired": lambda self, mac: False,
+            "pair": lambda self, mac: False,
+            "trust": lambda self, mac: True,
+            "connect": lambda self, mac: False,
+            "disconnect": lambda self, mac: True,
+            "audio_endpoints": lambda self: [],
+            "start_scan": lambda self: None,
+            "stop_scan": lambda self: None,
+        })()
+        spawned = []
+        daemon._bt_spawn = lambda key, fn=None, done=None: (
+            spawned.append(key),
+            done(None, fn()) if (done and fn) else None)
+        daemon.spawned = spawned
+        return daemon
+
+    def test_selected_absent_speaker_connects_with_backoff(self):
+        d = self._daemon()
+        d.selection = FakeSelection(f"bluez_sink.{MAC.replace(':', '_')}")
+        d._bt_sink_macs = set()
+
+        d._reconcile_bt_tick()
+        self.assertIn(f"connect:{MAC}", d.spawned)
+        self.assertEqual(d._bt_attempts[MAC], 1)
+
+        # Backoff: the immediate next tick must not re-attempt.
+        d._reconcile_bt_tick()
+        self.assertEqual(d.spawned.count(f"connect:{MAC}"), 1)
+
+        # Once the sink exists, no attempt at all.
+        d._bt_sink_macs = {MAC}
+        d.spawned.clear()
+        d._reconcile_bt_tick()
+        self.assertEqual(d.spawned, [])
+
+    def test_deselect_disconnects_driven_speaker(self):
+        d = self._daemon()
+        d.selection = FakeSelection(None)
+        d._bt_driven_mac = MAC
+
+        d._reconcile_bt_tick()
+        self.assertIn(f"disconnect:{MAC}", d.spawned)
+        self.assertIsNone(d._bt_driven_mac)
+
+        d.spawned.clear()
+        d._reconcile_bt_tick()
+        self.assertEqual(d.spawned, [])
+
+    def test_scan_window_lifecycle(self):
+        import time as _time
+        d = self._daemon()
+
+        d._on_bt_scan()
+        self.assertIn("scan", d.spawned)          # scan on
+        self.assertGreater(d._bt_scan_until, 0.0)
+
+        # Window expired -> scan off, then the window state clears.
+        d.spawned.clear()
+        d._bt_scan_until = _time.monotonic() - 1.0
+        d._reconcile_bt_tick()
+        self.assertIn("scan", d.spawned)
+        self.assertIs(d._bt_scan_close_pending, False)
+        self.assertEqual(d._bt_scan_until, 0.0)
+
+    def test_mid_window_refresh_throttled(self):
+        import time as _time
+        d = self._daemon()
+        d._on_bt_scan()
+        d.spawned.clear()
+        d._reconcile_bt_tick()                     # due refresh
+        self.assertIn("endpoints", d.spawned)
+        d.spawned.clear()
+        d._reconcile_bt_tick()                     # throttled
+        self.assertNotIn("endpoints", d.spawned)
+
+    def test_pairing_select_flow_completes_only_when_up(self):
+        d = self._daemon()
+        ok_calls = []
+        d.bt = type("B", (), {
+            "paired": lambda self, mac: False,
+            "pair": lambda self, mac: ok_calls.append("pair") or True,
+            "trust": lambda self, mac: ok_calls.append("trust") or True,
+            "connect": lambda self, mac: ok_calls.append("connect") or True,
+            "audio_endpoints": lambda self: [],
+            "start_scan": lambda self: None,
+            "stop_scan": lambda self: None,
+            "disconnect": lambda self, mac: True,
+        })()
+
+        d._on_bt_device_select(f"Lounge Speaker ({MAC})")
+        self.assertEqual(ok_calls, ["pair", "trust", "connect"])
+        # Spawn key dedupes per mac: a second press while in flight no-ops
+        # in production; with the synchronous stub the state is simply the
+        # last outcome — assert the state topic was published.
+        states = []
+        d.mqtt._publish = lambda topic, payload: states.append((topic, payload))
+        d._on_bt_device_select(f"Lounge Speaker ({MAC})")
+        self.assertIn(("t_dev/bt_devices/state", f"Lounge Speaker ({MAC})"),
+                      states)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

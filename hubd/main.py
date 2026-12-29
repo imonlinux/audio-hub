@@ -218,15 +218,14 @@ def node_prefix(node_name: str) -> str:
 
 
 def hardware_output_names(sink_names: list) -> list:
-    """Hardware sinks selectable as the unit output. Excludes the virtual
-    buses (no alsa_ prefix), PipeWire's auto_null placeholder, and BT
-    speakers (ducking semantics and the single-stack guarantee are designed
-    around wired output; revisit if a use case appears)."""
+    """Hardware sinks selectable as the unit output: wired ALSA sinks and
+    paired BT speakers (docs/bluetooth-output-spec.md amends the
+    device-selection spec's BT exclusion). Excludes the virtual buses (no
+    alsa_/bluez_ prefix) and PipeWire's auto_null placeholder."""
     return sorted(
         n for n in sink_names
-        if n.startswith("alsa_output.")
+        if (n.startswith("alsa_output.") or n.startswith("bluez_sink."))
         and not n.startswith("auto_null.")
-        and not n.startswith("bluez_sink.")
     )
 
 
@@ -1136,6 +1135,12 @@ class MQTTBridge:
         # Last published IR key-option list; publish_ir_editor_options skips
         # republishing while unchanged.
         self._ir_options_cache: "list | None" = None
+        # Bluetooth pairing entities (docs/bluetooth-output-spec.md): last
+        # published found-devices options; publish_bt_options skips
+        # republishing while unchanged.
+        self._bt_options: list = []
+        self._bt_scan_callback = None
+        self._bt_device_callback = None
 
     def on_volume_command(self, source: str, callback):
         """Register callback(level: float) for a source or 'master'."""
@@ -1177,6 +1182,14 @@ class MQTTBridge:
     def on_restart_request(self, callback):
         """Register callback() for {id}/restart/set (payload "PRESS")."""
         self._restart_callback = callback
+
+    def on_bt_scan(self, callback):
+        """Register callback() for the Bluetooth Scan button."""
+        self._bt_scan_callback = callback
+
+    def on_bt_device_select(self, callback):
+        """Register callback(option) for the Bluetooth Devices select."""
+        self._bt_device_callback = callback
 
     def attach_state_provider(self, provider):
         """Register fn() -> dict with current state, published on connect.
@@ -1336,6 +1349,11 @@ class MQTTBridge:
             elif len(parts) == 2 and parts[0] == "restart" and parts[1] == "set":
                 if payload == "PRESS" and self._restart_callback is not None:
                     self._emit(self._restart_callback)
+            # {id}/bt/scan/set -> Bluetooth Scan button (BT spec Section 3.3)
+            elif len(parts) == 3 and parts[0] == "bt" and parts[1] == "scan" \
+                    and parts[2] == "set":
+                if payload == "PRESS" and self._bt_scan_callback is not None:
+                    self._emit(self._bt_scan_callback)
             # {id}/setting/{key}/set -> runtime setting ("reset" = Reset button)
             elif len(parts) == 3 and parts[0] == "setting" and parts[2] == "set":
                 if self._setting_callback is not None:
@@ -1358,6 +1376,8 @@ class MQTTBridge:
                     self._emit(lambda: self._ducking_callback(on))
                 elif cmd in ("output", "tv_source") and self._selection_callback is not None:
                     self._emit(lambda: self._selection_callback(cmd, payload))
+                elif cmd == "bt_devices" and self._bt_device_callback is not None:
+                    self._emit(lambda: self._bt_device_callback(payload))
                 else:
                     log.debug(f"Unhandled MQTT command: {topic}")
             else:
@@ -1497,6 +1517,7 @@ class MQTTBridge:
         })
 
         entities.extend(self._selection_discovery(base, dev_id, availability, device))
+        entities.extend(self._bt_discovery(base, dev_id, availability, device))
         entities.extend(self._ir_discovery(base, dev_id, availability, device))
         entities.extend(self._update_discovery(base, dev_id, availability, device))
         if self.settings is not None:
@@ -1724,6 +1745,42 @@ class MQTTBridge:
             ))
         return entities
 
+    def _bt_discovery(self, base: str, dev_id: str, availability: str,
+                      device: dict) -> list:
+        """Bluetooth pairing entities (docs/bluetooth-output-spec.md
+        Section 3.3): the scan button and the found-devices select (options
+        are the last known endpoint set, republished by the BT reconciler
+        as discovery progresses)."""
+        return [
+            (
+                f"{base}/button/{dev_id}_bt_scan/config",
+                {
+                    "name": "Bluetooth Scan",
+                    "unique_id": f"{dev_id}_bt_scan",
+                    "command_topic": f"{dev_id}/bt/scan/set",
+                    "payload_press": "PRESS",
+                    "entity_category": "config",
+                    "availability_topic": availability,
+                    "icon": "mdi:bluetooth-search",
+                    "device": device,
+                },
+            ),
+            (
+                f"{base}/select/{dev_id}_bt_devices/config",
+                {
+                    "name": "Bluetooth Devices",
+                    "unique_id": f"{dev_id}_bt_devices",
+                    "state_topic": f"{dev_id}/bt_devices/state",
+                    "command_topic": f"{dev_id}/bt_devices/set",
+                    "options": self._bt_options,
+                    "entity_category": "config",
+                    "availability_topic": availability,
+                    "icon": "mdi:bluetooth-audio",
+                    "device": device,
+                },
+            ),
+        ]
+
     def _settings_discovery(self, base: str, dev_id: str, availability: str,
                             device: dict) -> list:
         """HA payloads for the runtime-settings entities (spec Section 4.3).
@@ -1829,6 +1886,30 @@ class MQTTBridge:
         for topic, payload in self._selection_discovery(base, dev_id, availability, device):
             payload["origin"] = self._origin()
             self._publish(topic, json.dumps(payload))
+
+    def publish_bt_options(self, options: list):
+        """Re-publish the found-devices select when its option list changes
+        (called by the BT reconciler as discovery progresses)."""
+        options = sorted(options)
+        if options == self._bt_options:
+            return
+        self._bt_options = options
+        if self.client is None:
+            return
+        base = self.cfg.mqtt_base_topic
+        dev_id = self.cfg.device_id
+        availability = self._availability_topic()
+        device = self._device_block()
+        for topic, payload in self._bt_discovery(base, dev_id, availability, device):
+            payload["origin"] = self._origin()
+            self._publish(topic, json.dumps(payload))
+
+    def publish_bt_device_state(self, option: "str | None"):
+        """Echo the Bluetooth Devices select — the last endpoint acted on
+        (spec Section 3.3). None is skipped: HA keeps its last value."""
+        if option is None:
+            return
+        self._publish(f"{self.cfg.device_id}/bt_devices/state", option)
 
     # -- state publishing (asyncio loop thread) ---------------------------------
     def _publish_initial_state(self):
@@ -2304,6 +2385,207 @@ class AudioControl:
 # -----------------------------------------------------------------------------
 # Main Daemon
 # -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Bluetooth Output (docs/bluetooth-output-spec.md)
+# -----------------------------------------------------------------------------
+# A paired BT speaker is a first-class output target. hubd drives BlueZ through
+# timeout-bounded bluetoothctl subprocess calls (spec Section 3.1: no new
+# Python dependency) and never on the asyncio loop — HubDaemon runs every call
+# on a worker thread via asyncio.to_thread.
+
+BT_A2DP_SINK_UUID_PREFIX = "0000110b"   # device accepts an audio stream from us
+BT_SCAN_WINDOW_S = 15.0
+BT_SCAN_REFRESH_S = 4.0                 # endpoint refresh cadence mid-window
+BT_CONNECT_BACKOFF_S = (2.0, 5.0, 10.0, 30.0, 60.0)
+
+BT_MAC_RE = re.compile(r"bluez_sink\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})")
+BT_ENDPOINT_MAC_RE = re.compile(r"\(([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\)$")
+
+
+def bt_mac_from_output_option(option: str) -> "str | None":
+    """MAC of the speaker behind a bluez output option (stable prefix
+    'bluez_sink.AA_BB_CC_DD_EE_FF' or the full profile-qualified node name);
+    None for every non-BT selection. Underscores are PipeWire's MAC spelling;
+    the colon form is what bluetoothctl speaks."""
+    m = BT_MAC_RE.match(option)
+    return m.group(1).replace("_", ":") if m else None
+
+
+def bt_endpoint_label(name: str, mac: str) -> str:
+    """Found-devices select option. The MAC suffix keeps duplicate device
+    names unique and survives the round trip through HA (bt_endpoint_mac)."""
+    return f"{name} ({mac})"
+
+
+def bt_endpoint_mac(option: str) -> "str | None":
+    """MAC from a found-devices select option ('Name (AA:BB:..)')."""
+    m = BT_ENDPOINT_MAC_RE.search(option)
+    return m.group(1).upper() if m else None
+
+
+def parse_bt_devices(output: str) -> list:
+    """Parse 'bluetoothctl devices' lines ('Device AA:BB:.. Some Name') into
+    [{mac, name}] in first-seen order; malformed lines are skipped."""
+    out = []
+    seen = set()
+    for line in output.splitlines():
+        line = line.strip()
+        if not line.startswith("Device "):
+            continue
+        parts = line.split(" ", 2)
+        if len(parts) < 3:
+            continue
+        mac = parts[1].upper()
+        if ":" not in mac or mac in seen:
+            continue
+        seen.add(mac)
+        out.append({"mac": mac, "name": parts[2].strip()})
+    return out
+
+
+def parse_bt_info_uuids(output: str) -> list:
+    """UUID lines from 'bluetoothctl info' output ('UUID: <name> (<uuid>)')."""
+    uuids = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line.startswith("UUID:"):
+            continue
+        tail = line.split("(", 1)[1] if "(" in line else line[len("UUID:"):]
+        uuid = tail.strip().rstrip(")").strip().lower()
+        if uuid:
+            uuids.append(uuid)
+    return uuids
+
+
+def is_audio_sink_device(uuids: list) -> bool:
+    """True when the device can accept an audio stream from us (A2DP Sink
+    role) — the spec's BT-audio-only filter for the found-devices select.
+    A2DP Source devices (phones) never pass."""
+    return any(u.startswith(BT_A2DP_SINK_UUID_PREFIX) for u in uuids)
+
+
+def bt_pair_output_ok(output: str) -> bool:
+    """bluetoothctl pair outcome: success, or AlreadyExists from pairing an
+    already-paired endpoint (idempotent per spec Section 3.3)."""
+    lowered = output.lower()
+    return "pairing successful" in lowered or "alreadyexists" in lowered
+
+
+class BTControl:
+    """BlueZ control plane via bluetoothctl (spec Section 3.1). Synchronous
+    and subprocess-backed; every call is timeout-bounded, and pair/trust/
+    connect outcomes are verified against the resulting 'bluetoothctl info'
+    state rather than the exit code (bluetoothctl exits 0 on some
+    failures). HubDaemon calls this only from asyncio.to_thread."""
+
+    PAIR_TIMEOUT_S = 30.0
+    CONNECT_TIMEOUT_S = 20.0
+    CTL_TIMEOUT_S = 8.0
+
+    def _ctl(self, *args, timeout=None) -> str:
+        proc = subprocess.run(
+            ["bluetoothctl", *args],
+            capture_output=True, text=True,
+            timeout=timeout or self.CTL_TIMEOUT_S)
+        return proc.stdout or ""
+
+    def available(self) -> bool:
+        try:
+            return "Controller" in self._ctl("list")
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def start_scan(self):
+        self._ctl("scan", "on")
+
+    def stop_scan(self):
+        self._ctl("scan", "off")
+
+    def devices(self) -> list:
+        return parse_bt_devices(self._ctl("devices"))
+
+    def audio_endpoints(self) -> list:
+        """Known devices passing the A2DP-sink filter (spec Section 3.2).
+        The name falls back to the MAC when BlueZ has none yet; entries keep
+        first-seen order so select options do not shuffle mid-scan."""
+        endpoints = []
+        for dev in self.devices():
+            try:
+                info = self._ctl("info", dev["mac"])
+            except subprocess.TimeoutExpired:
+                continue
+            if not is_audio_sink_device(parse_bt_info_uuids(info)):
+                continue
+            endpoints.append({"mac": dev["mac"],
+                              "name": dev["name"] or dev["mac"]})
+        return endpoints
+
+    def _info_flag(self, mac: str, field: str) -> bool:
+        try:
+            info = self._ctl("info", mac)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        for line in info.splitlines():
+            line = line.strip()
+            if line.startswith(f"{field}:"):
+                return line.split(":", 1)[1].strip().lower() == "yes"
+        return False
+
+    def paired(self, mac: str) -> bool:
+        return self._info_flag(mac, "Paired")
+
+    def trusted(self, mac: str) -> bool:
+        return self._info_flag(mac, "Trusted")
+
+    def connected(self, mac: str) -> bool:
+        return self._info_flag(mac, "Connected")
+
+    def pair(self, mac: str) -> bool:
+        """Pair, tolerating an existing pairing. Verified against the Paired
+        state, not the command output or exit code."""
+        try:
+            self._ctl("pair", mac, timeout=self.PAIR_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            log.warning(f"BT: pair {mac} timed out")
+            return False
+        except OSError as e:
+            log.warning(f"BT: pair {mac} failed: {e}")
+            return False
+        if self.paired(mac):
+            return True
+        log.warning(f"BT: pair {mac} did not reach the Paired state")
+        return False
+
+    def trust(self, mac: str) -> bool:
+        try:
+            self._ctl("trust", mac)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.warning(f"BT: trust {mac} failed: {e}")
+            return False
+        return self.trusted(mac)
+
+    def connect(self, mac: str) -> bool:
+        """Connect and verify the Connected state (spec Section 3.3: the
+        pairing flow completes only when the transport comes up)."""
+        try:
+            self._ctl("connect", mac, timeout=self.CONNECT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            log.warning(f"BT: connect {mac} timed out")
+            return False
+        except OSError as e:
+            log.warning(f"BT: connect {mac} failed: {e}")
+            return False
+        return self.connected(mac)
+
+    def disconnect(self, mac: str) -> bool:
+        try:
+            self._ctl("disconnect", mac)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.warning(f"BT: disconnect {mac} failed: {e}")
+            return False
+        return not self.connected(mac)
+
+
 class HubDaemon:
     """Main hub daemon coordinating all subsystems."""
 
@@ -2341,6 +2623,22 @@ class HubDaemon:
                                     "latest": "", "error": None}
         self._update_last_payload: "str | None" = None
 
+        # Bluetooth output (docs/bluetooth-output-spec.md). Discovery-window
+        # bookkeeping, the last endpoint option set published, the speaker
+        # currently driven for connect/disconnect, per-mac connect backoff,
+        # and the bluez sink MACs seen by the last selection reconcile.
+        self.bt = BTControl()
+        self._bt_scan_until = 0.0
+        self._bt_scan_close_pending = False
+        self._bt_next_endpoint_refresh = 0.0
+        self._bt_driven_mac: "str | None" = None
+        self._bt_attempts: dict = {}
+        self._bt_ready_at: dict = {}
+        self._bt_sink_macs: set = set()
+        self._bt_work: set = set()
+        # Set in run(); None until then (handlers no-op rather than crash).
+        self._bt_loop: "asyncio.AbstractEventLoop | None" = None
+
         # MQTT command handlers (run on the asyncio loop)
         self.mqtt.on_volume_command("tv", self._on_tv_volume)
         self.mqtt.on_volume_command("bt", self._on_bt_volume)
@@ -2355,6 +2653,8 @@ class HubDaemon:
         self.mqtt.on_ir_edit_identify(self._on_ir_edit_identify)
         self.mqtt.on_update_install(self._on_update_install)
         self.mqtt.on_restart_request(self._on_restart_request)
+        self.mqtt.on_bt_scan(self._on_bt_scan)
+        self.mqtt.on_bt_device_select(self._on_bt_device_select)
         self.mqtt.attach_state_provider(self._snapshot)
         self.mqtt.attach_selection_provider(self._selection_snapshot)
         self.mqtt.attach_update_provider(self._update_snapshot)
@@ -2452,6 +2752,136 @@ class HubDaemon:
             self._reconcile_selection_tick()
         except Exception as e:
             log.warning(f"{key} selection apply failed (will retry): {e}")
+
+    # -- Bluetooth output (docs/bluetooth-output-spec.md; loop thread) -------
+    # Every bluetoothctl call takes seconds, so none runs on the loop:
+    # _bt_spawn fans work out to asyncio.to_thread, one in-flight task per
+    # key, with an optional completion hook run back on the loop.
+
+    def _bt_spawn(self, key: str, fn, done=None):
+        loop = self._bt_loop
+        if loop is None or key in self._bt_work:
+            return
+        self._bt_work.add(key)
+
+        async def _run():
+            error, result = None, None
+            try:
+                result = await asyncio.to_thread(fn)
+            except Exception as e:
+                error = e
+            self._bt_work.discard(key)
+            if error is not None:
+                log.warning(f"BT: background work {key} failed: {error}")
+            if done is not None:
+                try:
+                    done(error, result)
+                except Exception as e:
+                    log.warning(f"BT: completion hook {key} failed: {e}")
+        loop.create_task(_run())
+
+    def _on_bt_scan(self):
+        """Bluetooth Scan button: open (or restart) the discovery window.
+        Endpoints refresh on the BT tick while the window is open; expiry
+        closes discovery (spec Section 3.3)."""
+        self._bt_scan_until = time.monotonic() + BT_SCAN_WINDOW_S
+        self._bt_scan_close_pending = False
+        self._bt_next_endpoint_refresh = 0.0
+        log.info("BT: discovery window opened")
+        self._bt_spawn("scan", self.bt.start_scan)
+
+    def _on_bt_device_select(self, option: str):
+        """Found-devices select: pair -> trust -> connect the endpoint.
+        Pairing an already-paired speaker is tolerated (idempotent); the
+        flow completes only when the transport is up (spec Section 3.3)."""
+        mac = bt_endpoint_mac(option)
+        if mac is None:
+            log.warning(f"BT: ignoring endpoint option {option!r}: no MAC")
+            return
+
+        def work():
+            if not self.bt.paired(mac):
+                if not self.bt.pair(mac):
+                    return False
+            return self.bt.trust(mac) and self.bt.connect(mac)
+
+        def done(error, ok):
+            # The select state records the last endpoint acted on regardless
+            # of outcome (spec Section 3.3); a fresh endpoint list also lets
+            # a successful pair surface in Output Device on the next tick.
+            self.mqtt.publish_bt_device_state(option)
+            self._bt_refresh_endpoints_later()
+
+        log.info(f"BT: pairing endpoint {option!r}")
+        self._bt_spawn(f"endpoint:{mac}", work, done)
+
+    def _bt_refresh_endpoints_later(self):
+        self._bt_spawn("endpoints", self.bt.audio_endpoints, self._bt_endpoints_done)
+
+    def _bt_endpoints_done(self, error, endpoints):
+        if error is not None or endpoints is None:
+            return
+        self._bt_endpoints = endpoints
+        self.mqtt.publish_bt_options(
+            [bt_endpoint_label(e["name"], e["mac"]) for e in endpoints])
+
+    def _reconcile_bt_tick(self):
+        """Bluetooth lifecycle tick (2 s cadence, on the loop; spec Section
+        3.5). Owns the discovery window, ensure-connected for the selected
+        BT output (capped backoff), and disconnect-on-deselect. Routing
+        itself stays with the selection reconciler: this tick manages the
+        transport only, duct moves happen when the sink exists."""
+        now = time.monotonic()
+        if self._bt_scan_until and now >= self._bt_scan_until \
+                and not self._bt_scan_close_pending:
+            self._bt_scan_close_pending = True
+            log.info("BT: discovery window closed")
+            self._bt_spawn("scan", self.bt.stop_scan, self._bt_scan_close_done)
+        elif self._bt_scan_until and now >= self._bt_next_endpoint_refresh:
+            self._bt_next_endpoint_refresh = now + BT_SCAN_REFRESH_S
+            self._bt_refresh_endpoints_later()
+
+        want = self.selection.get("output")
+        mac = bt_mac_from_output_option(want) if want else None
+        if mac is not None:
+            self._bt_driven_mac = mac
+            if mac not in self._bt_sink_macs and now >= self._bt_ready_at.get(mac, 0.0) \
+                    and f"connect:{mac}" not in self._bt_work:
+                attempts = self._bt_attempts.get(mac, 0)
+                self._bt_attempts[mac] = attempts + 1
+                self._bt_ready_at[mac] = now + BT_CONNECT_BACKOFF_S[
+                    min(attempts, len(BT_CONNECT_BACKOFF_S) - 1)]
+
+                def done(error, ok):
+                    if ok:
+                        log.info(f"BT: speaker {mac} connected; "
+                                 f"routing retargets on the next reconcile")
+                        self._bt_attempts.pop(mac, None)
+                        self._bt_ready_at.pop(mac, None)
+                    else:
+                        log.warning(f"BT: connect {mac} failed; retrying with backoff")
+
+                log.info(f"BT: connecting selected output speaker {mac} "
+                         f"(attempt {attempts + 1})")
+                self._bt_spawn(f"connect:{mac}",
+                               lambda: self.bt.connect(mac), done)
+        elif self._bt_driven_mac is not None:
+            former = self._bt_driven_mac
+            self._bt_driven_mac = None
+            self._bt_attempts.pop(former, None)
+            self._bt_ready_at.pop(former, None)
+            log.info(f"BT: output deselected; disconnecting {former}")
+            self._bt_spawn(f"disconnect:{former}",
+                           lambda: self.bt.disconnect(former))
+
+    def _bt_scan_close_done(self, error, _result):
+        # scan_until clears only when scan off actually ran (or failed):
+        # a spawn blocked by an in-flight start leaves the window pending,
+        # and the next button press re-opens it cleanly either way.
+        self._bt_scan_close_pending = False
+        self._bt_scan_until = 0.0
+        if error is None:
+            self._bt_refresh_endpoints_later()
 
     # -- IR key handling (loop thread) -----------------------------------------------
     def _on_ir_key(self, key_name: str, is_repeat: bool):
@@ -2744,6 +3174,10 @@ class HubDaemon:
             return
         outputs = hardware_output_names(list(snap["sinks"]))
         captures = hardware_capture_names(list(snap["sources"]))
+        # Live BT speaker MACs — the BT lifecycle tick's connected check
+        # (a bluez sink node exists exactly when the transport is up).
+        self._bt_sink_macs = {
+            m for m in (bt_mac_from_output_option(n) for n in outputs) if m}
 
         options = {"output": build_options(outputs),
                    "tv_source": build_options(captures)}
@@ -2819,6 +3253,10 @@ class HubDaemon:
             except Exception as e:
                 log.debug(f"selection reconcile error: {e}")
             try:
+                self._reconcile_bt_tick()
+            except Exception as e:
+                log.debug(f"bt reconcile error: {e}")
+            try:
                 self._ir_identify_tick()
             except Exception as e:
                 log.debug(f"ir identify tick error: {e}")
@@ -2859,6 +3297,8 @@ class HubDaemon:
         self.ducking = DuckingEngine(self.cfg, loop, self.stop_event,
                                      self.selection, self.settings)
         self.ducking.on_change(self._on_hub_state)
+        # BT subprocess work fans out onto this loop via _bt_spawn.
+        self._bt_loop = loop
         # The IR worker thread dispatches keypresses onto this loop; without
         # this the handler logs keys but silently drops them.
         self.ir.set_loop(loop)

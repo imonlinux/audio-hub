@@ -245,7 +245,9 @@ class TestOptionsRepublish(ReconcileTestBase):
         self.daemon._reconcile_selection_tick()
         self.assertIn(hubd.node_prefix(DAC), self.published_options()["output"])
 
-    def test_bt_and_buses_never_listed(self):
+    def test_buses_and_placeholders_never_listed_bt_sinks_are(self):
+        # bluez_sink is a selectable output per docs/bluetooth-output-spec.md;
+        # buses, auto_null, monitors and bluez_source (BT capture) stay out.
         snap = fresh_graph()
         snap["sinks"]["bus.tv"] = 90
         snap["sinks"]["bluez_sink.11_22_33.a2dp-sink"] = 91
@@ -255,7 +257,8 @@ class TestOptionsRepublish(ReconcileTestBase):
         self.set_audio(snap)
         self.daemon._reconcile_selection_tick()
         opts = self.published_options()
-        self.assertEqual(opts["output"], [hubd.node_prefix(BUILT_IN)])
+        self.assertEqual(opts["output"], [hubd.node_prefix(BUILT_IN),
+                                          "bluez_sink.11_22_33"])
         self.assertEqual(opts["tv_source"], [hubd.node_prefix(UR23_STEREO)])
 
 
