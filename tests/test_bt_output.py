@@ -170,6 +170,79 @@ def make_bt(info_by_mac, cmd_outputs=None):
 
 
 class TestBTControl(unittest.TestCase):
+    class FakeProc:
+        def __init__(self):
+            self.written = []
+            self.waited = 0
+            self.killed = False
+            self.stdin = self
+
+        def write(self, data):
+            self.written.append(data)
+
+        def flush(self):
+            pass
+
+        def wait(self, timeout=None):
+            self.waited += 1
+            return 0
+
+        def kill(self):
+            self.killed = True
+
+    def _patch_popen(self):
+        procs = []
+        real_popen = hubd.subprocess.Popen
+
+        def fake_popen(*args, **kwargs):
+            proc = self.FakeProc()
+            procs.append(proc)
+            return proc
+        return mock.patch.object(hubd.subprocess, "Popen",
+                                 side_effect=fake_popen), procs
+
+    def test_start_scan_holds_client_open(self):
+        """The discovery client must outlive the call: bluetoothd ends the
+        session when the bluetoothctl process exits (~10 ms with the old
+        fire-and-forget spawn; regression)."""
+        patcher, procs = self._patch_popen()
+        bt = hubd.BTControl()
+        bt._ctl = lambda *a, **k: ""
+        with patcher:
+            bt.start_scan()
+        self.assertIs(bt._scan_proc, procs[0])
+        self.assertEqual(procs[0].written, ["scan on\n"])
+
+    def test_start_scan_restarts_close_previous_client(self):
+        patcher, procs = self._patch_popen()
+        bt = hubd.BTControl()
+        bt._ctl = lambda *a, **k: ""
+        with patcher:
+            bt.start_scan()
+            bt.start_scan()
+        self.assertEqual(len(procs), 2)
+        self.assertIn("scan off\nquit\n", procs[0].written)
+        self.assertIs(bt._scan_proc, procs[1])
+
+    def test_stop_scan_closes_held_client(self):
+        patcher, procs = self._patch_popen()
+        bt = hubd.BTControl()
+        bt._ctl = lambda *a, **k: ""
+        with patcher:
+            bt.start_scan()
+            bt.stop_scan()
+        self.assertIn("scan off\nquit\n", procs[0].written)
+        self.assertIsNotNone(procs[0].waited)
+        self.assertIsNone(bt._scan_proc)
+
+    def test_stop_scan_falls_back_without_client(self):
+        bt = hubd.BTControl()
+        sent = []
+        bt._ctl = lambda *a, **k: sent.append(" ".join(a)) or ""
+        bt.stop_scan()
+        self.assertIn("scan off", sent)
+        self.assertIsNone(bt._scan_proc)
+
     def test_pair_idempotent_on_already_paired(self):
         bt = make_bt({MAC: INFO_SPEAKER},
                      {"pair " + MAC: "Failed to pair: org.bluez.Error.AlreadyExists"})

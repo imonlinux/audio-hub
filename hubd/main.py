@@ -2484,6 +2484,14 @@ class BTControl:
     CONNECT_TIMEOUT_S = 20.0
     CTL_TIMEOUT_S = 8.0
 
+    def __init__(self):
+        # Held-open discovery client: bluetoothd binds a discovery session to
+        # the requesting client's D-Bus connection, so a fire-and-forget
+        # 'bluetoothctl scan on' tears the scan down the moment that process
+        # exits (~10 ms; observed via btmon). start_scan() keeps a client
+        # alive on a stdin pipe for the life of the window instead.
+        self._scan_proc = None
+
     def _ctl(self, *args, timeout=None) -> str:
         proc = subprocess.run(
             ["bluetoothctl", *args],
@@ -2498,10 +2506,41 @@ class BTControl:
             return False
 
     def start_scan(self):
-        self._ctl("scan", "on")
+        self.stop_scan()
+        proc = subprocess.Popen(
+            ["bluetoothctl"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, text=True)
+        try:
+            proc.stdin.write("scan on\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            proc.kill()
+            proc.wait()
+            raise
+        self._scan_proc = proc
 
     def stop_scan(self):
-        self._ctl("scan", "off")
+        proc, self._scan_proc = self._scan_proc, None
+        if proc is None:
+            # No held client (fresh window after a daemon restart): the
+            # one-shot off is best effort — a stale session from a dead
+            # client is already gone with it.
+            try:
+                self._ctl("scan", "off")
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            return
+        try:
+            proc.stdin.write("scan off\nquit\n")
+            proc.stdin.flush()
+            proc.wait(timeout=self.CTL_TIMEOUT_S)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
 
     def devices(self) -> list:
         return parse_bt_devices(self._ctl("devices"))
