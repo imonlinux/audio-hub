@@ -226,6 +226,25 @@ class TestDiscovery(unittest.TestCase):
         self.assertEqual(select["entity_category"], "config")
         self.assertEqual(select["options"], [])
 
+    def test_on_connect_subscribes_bt_topics(self):
+        """_on_connect must subscribe to every command topic the dispatcher
+        handles — the scan button and devices select are advertised to HA
+        but inert without their subscriptions (regression)."""
+        bridge = self._bridge()
+
+        class Rec:
+            subs = []
+            def subscribe(self, topic):
+                self.subs.append(topic)
+            def publish(self, topic, payload, retain=False):
+                pass
+        bridge.client = Rec()
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge._on_connect(bridge.client, None, None,
+                               mock.Mock(value=0), None)
+        self.assertIn("t_dev/bt/scan/set", Rec.subs)
+        self.assertIn("t_dev/bt_devices/set", Rec.subs)
+
     def test_full_discovery_includes_bt_entities(self):
         bridge = self._bridge()
 

@@ -1293,6 +1293,8 @@ class MQTTBridge:
         client.subscribe(f"{self.cfg.device_id}/ir_edit/+/set")
         client.subscribe(f"{self.cfg.device_id}/update/install")
         client.subscribe(f"{self.cfg.device_id}/restart/set")
+        client.subscribe(f"{self.cfg.device_id}/bt/scan/set")
+        client.subscribe(f"{self.cfg.device_id}/bt_devices/set")
 
         client.publish(self._availability_topic(), "online", retain=True)
         self._publish_discovery(client)
