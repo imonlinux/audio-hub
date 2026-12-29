@@ -25,8 +25,10 @@ import main as hubd  # noqa: E402
 
 
 A2DP_SINK_UUID = "0000110b-0000-1000-8000-00805f9b34fb"
-A2DP_SRC_UUID = "0000110c-0000-1000-8000-00805f9b34fb"
+A2DP_SRC_UUID = "0000110a-0000-1000-8000-00805f9b34fb"
 AVRCP_CTRL_UUID = "0000110e-0000-1000-8000-00805f9b34fb"
+AVRCP_TARGET_UUID = "0000110c-0000-1000-8000-00805f9b34fb"
+OBEX_OPP_UUID = "00001105-0000-1000-8000-00805f9b34fb"
 MAC = "AA:BB:CC:DD:EE:FF"
 
 INFO_SPEAKER = (
@@ -45,8 +47,27 @@ INFO_PHONE = (
     "\tName: James's Phone\n"
     "\tPaired: yes\n"
     "\tConnected: no\n"
+    "\tUUID: OBEX Object Push          (" + OBEX_OPP_UUID + ")\n"
     "\tUUID: Audio Source              (" + A2DP_SRC_UUID + ")\n"
-    "\tUUID: A/V Remote Control Target (" + AVRCP_CTRL_UUID + ")\n")
+    "\tUUID: A/V Remote Control Target (" + AVRCP_TARGET_UUID + ")\n"
+    "\tUUID: A/V Remote Control        (" + AVRCP_CTRL_UUID + ")\n")
+
+# Real post-pairing SDP set captured from the hub's QC45 (C8:7B:23:9E:B8:D7):
+# AVRCP Target 110c is present on headphones too — not a source signal.
+INFO_BOSE_POSTPAIR = (
+    "Device C8:7B:23:9E:B8:D7 (public)\n"
+    "\tName: Bose QC45\n"
+    "\tAlias: Bose QC45\n"
+    "\tPaired: yes\n"
+    "\tTrusted: yes\n"
+    "\tConnected: no\n"
+    "\tUUID: Serial Port               (00001101-0000-1000-8000-00805f9b34fb)\n"
+    "\tUUID: Headset                   (00001108-0000-1000-8000-00805f9b34fb)\n"
+    "\tUUID: Audio Sink                (" + A2DP_SINK_UUID + ")\n"
+    "\tUUID: A/V Remote Control Target (" + AVRCP_TARGET_UUID + ")\n"
+    "\tUUID: A/V Remote Control        (" + AVRCP_CTRL_UUID + ")\n"
+    "\tUUID: Handsfree                 (0000111e-0000-1000-8000-00805f9b34fb)\n"
+    "\tUUID: PnP Information           (00001200-0000-1000-8000-00805f9b34fb)\n")
 
 
 def make_config(**kwargs):
@@ -125,13 +146,23 @@ class TestParsers(unittest.TestCase):
         self.assertEqual(uuids, [A2DP_SINK_UUID, AVRCP_CTRL_UUID])
         self.assertEqual(hubd.parse_bt_info_uuids("no uuids here"), [])
 
-    def test_audio_sink_filter(self):
-        self.assertTrue(hubd.is_audio_sink_device(
-            hubd.parse_bt_info_uuids(INFO_SPEAKER)))
-        # A phone exposes A2DP Source (and AVRCP) but never A2DP Sink.
-        self.assertFalse(hubd.is_audio_sink_device(
+    def test_excluded_endpoint_markers(self):
+        # Phones and PCs carry the marker set (Audio Source / OBEX / AGs).
+        self.assertTrue(hubd.is_excluded_endpoint(
             hubd.parse_bt_info_uuids(INFO_PHONE)))
-        self.assertFalse(hubd.is_audio_sink_device([]))
+        for marker in ("0000110a", "00001105", "00001106",
+                       "00001112", "0000111f"):
+            self.assertTrue(hubd.is_excluded_endpoint([marker + "-0000-1000-8000-00805f9b34fb"]))
+        # The QC45 post-pairing: AVRCP Target 110c on every audio device —
+        # kept, not read as a source signal.
+        self.assertFalse(hubd.is_excluded_endpoint(
+            hubd.parse_bt_info_uuids(INFO_SPEAKER)))
+        self.assertFalse(hubd.is_excluded_endpoint(
+            hubd.parse_bt_info_uuids(INFO_BOSE_POSTPAIR)))
+        # Pre-pair LE advert: no roles at all — kept.
+        self.assertFalse(hubd.is_excluded_endpoint([]))
+        self.assertFalse(hubd.is_excluded_endpoint(
+            ["0000febe-0000-1000-8000-00805f9b34fb"]))
 
     def test_pair_outcome(self):
         self.assertTrue(hubd.bt_pair_output_ok("Pairing successful"))
@@ -268,12 +299,26 @@ class TestBTControl(unittest.TestCase):
         self.assertTrue(bt.disconnect(MAC))
 
     def test_audio_endpoints_filter(self):
+        info_bose_prepair = (
+            "Device C8:7B:23:9E:B8:D7 (public)\n"
+            "\tAlias: C8-7B-23-9E-B8-D7\n"
+            "\tPaired: no\n"
+            "\tTrusted: no\n"
+            "\tConnected: no\n")  # vendor UUID advert only — no UUID lines
         bt = make_bt({MAC: INFO_SPEAKER,
-                      "11:22:33:44:55:66": INFO_PHONE},
+                      "11:22:33:44:55:66": INFO_PHONE,
+                      "C8:7B:23:9E:B8:D7": INFO_BOSE_POSTPAIR,
+                      "DD:DD:DD:DD:DD:DD": info_bose_prepair},
                      {"devices": "Device " + MAC + " Lounge Speaker\n"
-                      "Device 11:22:33:44:55:66 James's Phone\n"})
+                      "Device 11:22:33:44:55:66 James's Phone\n"
+                      "Device C8:7B:23:9E:B8:D7 Bose QC45\n"
+                      "Device DD:DD:DD:DD:DD:DD C8-7B-23-9E-B8-D7\n"})
         endpoints = bt.audio_endpoints()
-        self.assertEqual(endpoints, [{"mac": MAC, "name": "Lounge Speaker"}])
+        self.assertEqual(endpoints, [
+            {"mac": MAC, "name": "Lounge Speaker"},
+            {"mac": "C8:7B:23:9E:B8:D7", "name": "Bose QC45"},
+            {"mac": "DD:DD:DD:DD:DD:DD", "name": "C8-7B-23-9E-B8-D7"},
+        ])
 
     def test_available_false_when_missing(self):
         bt = hubd.BTControl()
@@ -385,6 +430,79 @@ class TestRouting(unittest.TestCase):
         bridge._loop = ImmediateLoop()
         bridge._on_message(None, None, mqtt_msg("t_dev/bt/volume/set", "0.5"))
         self.assertEqual(captured, [0.5])
+
+
+class TestSelectFlow(unittest.TestCase):
+    """_on_bt_device_select connect-retry and outcome logging with a
+    stubbed BTControl and a synchronous _bt_spawn."""
+
+    def _daemon(self, connect_results, paired=True):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = tmp.name
+        self.addCleanup(lambda: os.environ.__setitem__("HOME", old_home)
+                        if old_home is not None
+                        else os.environ.pop("HOME", None))
+        daemon = hubd.HubDaemon(make_config())
+        calls = {"pair": 0, "connect": 0}
+
+        def connect(mac):
+            calls["connect"] += 1
+            results = list(connect_results)
+            return results[min(calls["connect"] - 1, len(results) - 1)]
+
+        daemon.bt = type("B", (), {
+            "paired": lambda self, mac: paired,
+            "pair": lambda self, mac: (calls.__setitem__("pair", 1), True)[1],
+            "trust": lambda self, mac: True,
+            "connect": lambda self, mac: connect(mac),
+            "audio_endpoints": lambda self: [],
+        })()
+        daemon._loop = ImmediateLoop()
+        daemon._bt_spawn = lambda key, fn=None, done=None: (
+            done(None, fn()) if (done and fn) else None)
+        daemon.published = []
+        daemon.options_published = []
+        daemon.mqtt = type("M", (), {
+            "publish_bt_device_state": lambda self, o:
+                daemon.published.append(o),
+            "publish_bt_options": lambda self, options:
+                daemon.options_published.append(tuple(options)),
+        })()
+        daemon.calls = calls
+        return daemon
+
+    def option(self):
+        return "Bose QC45 (C8:7B:23:9E:B8:D7)"
+
+    def test_connect_retry_until_transport_up(self):
+        d = self._daemon([False, True])
+        with mock.patch.object(hubd.time, "sleep"), \
+                self.assertLogs("hubd", level="INFO") as logs:
+            d._on_bt_device_select(self.option())
+        self.assertEqual(d.calls["connect"], 2)
+        self.assertIn("BT: endpoint 'Bose QC45 (C8:7B:23:9E:B8:D7)' connected",
+                      logs.output[-1])
+        self.assertEqual(d.published, [self.option()])
+
+    def test_connect_exhausted_reports_clearly(self):
+        d = self._daemon([False])
+        with mock.patch.object(hubd.time, "sleep"), \
+                self.assertLogs("hubd", level="WARNING") as logs:
+            d._on_bt_device_select(self.option())
+        self.assertEqual(d.calls["connect"], hubd.BT_CONNECT_ATTEMPTS)
+        joined = "\n".join(logs.output)
+        self.assertIn("paired but the transport did not come up", joined)
+        # The state still records the last endpoint acted on (§3.3).
+        self.assertEqual(d.published, [self.option()])
+
+    def test_already_paired_skips_pair(self):
+        d = self._daemon([True])
+        with mock.patch.object(hubd.time, "sleep"):
+            d._on_bt_device_select(self.option())
+        self.assertEqual(d.calls["pair"], 0)
+        self.assertEqual(d.calls["connect"], 1)
 
 
 class FakeSelection:

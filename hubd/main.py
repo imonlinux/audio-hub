@@ -2395,9 +2395,23 @@ class AudioControl:
 # Python dependency) and never on the asyncio loop — HubDaemon runs every call
 # on a worker thread via asyncio.to_thread.
 
-BT_A2DP_SINK_UUID_PREFIX = "0000110b"   # device accepts an audio stream from us
+# Devices that serve phone/computer roles — excluded from the found-devices
+# select. Verified against real paired sets on this hub: phones and PCs all
+# carry OBEX and audio-gateway records; the QC45 carries none of them.
+# 110a is the actual A2DP Source UUID. 110c is A/V Remote Control Target —
+# every audio device (headphones included) advertises it post-pairing, so it
+# must NOT be read as a source signal.
+BT_EXCLUDED_UUID_PREFIXES = (
+    "0000110a",   # A2DP Source (sends audio at us: phones, PCs, TX dongles)
+    "00001105",   # OBEX Object Push
+    "00001106",   # OBEX File Transfer
+    "00001112",   # Headset Audio Gateway
+    "0000111f",   # Handsfree Audio Gateway
+)
 BT_SCAN_WINDOW_S = 15.0
 BT_SCAN_REFRESH_S = 4.0                 # endpoint refresh cadence mid-window
+BT_CONNECT_ATTEMPTS = 3                 # within one select flow
+BT_CONNECT_RETRY_S = 2.0
 BT_CONNECT_BACKOFF_S = (2.0, 5.0, 10.0, 30.0, 60.0)
 
 BT_MAC_RE = re.compile(r"bluez_sink\.([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})")
@@ -2459,11 +2473,15 @@ def parse_bt_info_uuids(output: str) -> list:
     return uuids
 
 
-def is_audio_sink_device(uuids: list) -> bool:
-    """True when the device can accept an audio stream from us (A2DP Sink
-    role) — the spec's BT-audio-only filter for the found-devices select.
-    A2DP Source devices (phones) never pass."""
-    return any(u.startswith(BT_A2DP_SINK_UUID_PREFIX) for u in uuids)
+def is_excluded_endpoint(uuids: list) -> bool:
+    """True when the device serves a phone/computer role (the marker set
+    in BT_EXCLUDED_UUID_PREFIXES); the found-devices select excludes only
+    these. Headsets expose their A2DP roles from SDP only after pairing,
+    and vendor-UUID-only LE adverts (the QC45 pre-pair) carry no role at
+    all, so anything without a marker passes (spec Section 3.2,
+    revised)."""
+    return any(u.startswith(p) for p in BT_EXCLUDED_UUID_PREFIXES
+               for u in uuids)
 
 
 def bt_pair_output_ok(output: str) -> bool:
@@ -2546,16 +2564,18 @@ class BTControl:
         return parse_bt_devices(self._ctl("devices"))
 
     def audio_endpoints(self) -> list:
-        """Known devices passing the A2DP-sink filter (spec Section 3.2).
-        The name falls back to the MAC when BlueZ has none yet; entries keep
-        first-seen order so select options do not shuffle mid-scan."""
+        """Devices offered for pairing (spec Section 3.2, revised):
+        phone/computer-role devices are excluded (is_excluded_endpoint),
+        everything else passes. The name falls back to the MAC when BlueZ
+        has none yet; entries keep first-seen order so select options do
+        not shuffle mid-scan."""
         endpoints = []
         for dev in self.devices():
             try:
                 info = self._ctl("info", dev["mac"])
             except subprocess.TimeoutExpired:
                 continue
-            if not is_audio_sink_device(parse_bt_info_uuids(info)):
+            if is_excluded_endpoint(parse_bt_info_uuids(info)):
                 continue
             endpoints.append({"mac": dev["mac"],
                               "name": dev["name"] or dev["mac"]})
@@ -2834,7 +2854,10 @@ class HubDaemon:
     def _on_bt_device_select(self, option: str):
         """Found-devices select: pair -> trust -> connect the endpoint.
         Pairing an already-paired speaker is tolerated (idempotent); the
-        flow completes only when the transport is up (spec Section 3.3)."""
+        flow completes only when the transport is up (spec Section 3.3).
+        A freshly paired headset often needs more than one connect attempt
+        (it leaves pairing/advertise mode as it pairs), so connect retries
+        briefly inside the bounded flow."""
         mac = bt_endpoint_mac(option)
         if mac is None:
             log.warning(f"BT: ignoring endpoint option {option!r}: no MAC")
@@ -2844,9 +2867,26 @@ class HubDaemon:
             if not self.bt.paired(mac):
                 if not self.bt.pair(mac):
                     return False
-            return self.bt.trust(mac) and self.bt.connect(mac)
+            if not self.bt.trust(mac):
+                return False
+            for attempt in range(1, BT_CONNECT_ATTEMPTS + 1):
+                if self.bt.connect(mac):
+                    return True
+                if attempt < BT_CONNECT_ATTEMPTS:
+                    log.info(f"BT: connect {mac} attempt {attempt} failed; "
+                             f"retrying in {BT_CONNECT_RETRY_S:.0f} s")
+                    time.sleep(BT_CONNECT_RETRY_S)
+            return False
 
         def done(error, ok):
+            if error is not None:
+                log.warning(f"BT: endpoint {option!r} flow errored: {error}")
+            elif ok:
+                log.info(f"BT: endpoint {option!r} connected")
+            else:
+                log.warning(f"BT: endpoint {option!r} paired but the "
+                            "transport did not come up; press Scan and "
+                            "select it again to retry")
             # The select state records the last endpoint acted on regardless
             # of outcome (spec Section 3.3); a fresh endpoint list also lets
             # a successful pair surface in Output Device on the next tick.

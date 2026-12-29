@@ -21,7 +21,7 @@ retargets away.
 1. **Single output for this spec** — the BT speaker is an alternative
    output, not an additional zone.
 2. **Full pairing from HA** — a scan button plus a selector listing found
-   endpoints, filtered to BT audio devices only.
+   endpoints, filtered to exclude phone/computer-role devices.
 3. **Output Device select integration** — BT sinks appear in the output
    select whenever a sink is registered.
 4. **Master volume over BT** — master volume maps to the speaker's absolute
@@ -49,11 +49,22 @@ is unchanged.
 
 ### 3.2 Endpoint filter
 
-A discovered or known device is offered for pairing only if its UUID set
-includes the A2DP Sink UUID `0000110b-0000-1000-8000-00805f9b34fb` — i.e.
-the device can *accept* an audio stream from the hub. Phones, tablets and
-non-audio devices never appear in the selector. Names come from BlueZ
-when available; the MAC is the stable option value.
+A discovered or known device is offered for pairing unless its UUID set
+includes a phone/computer role marker: A2DP Source `0000110a` (audio
+pushed *at* the hub — phones, PCs, TX dongles), OBEX Object Push
+`00001105`, OBEX File Transfer `00001106`, Headset AG `00001112`, or
+Handsfree AG `0000111f`. Headphones and speakers carry none of these.
+
+Revision note: the original rule required the A2DP Sink UUID `0000110b`
+pre-pairing, which failed both ways in practice. Modern headsets
+LE-advertise vendor UUIDs alone (the Bose QC45 advertises only 0xFEBE)
+and expose their real roles from SDP only after pairing, so the speaker
+this feature exists for was never listable; and post-pairing, AVRCP
+Target `0000110c` appears on every audio device including headphones, so
+it is not a source signal either. The marker set above was verified
+against the hub's own paired phone, PCs, and the QC45. Names come from
+BlueZ when available (a freshly discovered device may show its MAC until
+the scan response is merged); the MAC is the stable option value.
 
 ### 3.3 Entity surface (both entity_category: config)
 
@@ -123,8 +134,8 @@ pairing persistence. Removing a pairing is out of scope for this pass
 ## 5. Test plan
 
 Container-side (unit): bluez sinks pass `hardware_output_names()`; prefix
-stability across `a2dp-sink`/`a2dp-sbc`; found-endpoint filter against the
-A2DP UUID; idempotent-pair result parsing.
+stability across `a2dp-sink`/`a2dp-sbc`; found-endpoint filter excludes
+phone/computer role markers; idempotent-pair result parsing.
 
 On-device (operator): scan lists the speaker; select → pair + connect;
 Output Device gains the speaker; selecting it moves audio; master volume
